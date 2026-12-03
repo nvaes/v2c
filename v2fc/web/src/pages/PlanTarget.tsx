@@ -8,6 +8,7 @@ import {
   PlanOut,
   PlanVmMappingUpdate,
   PlanVmOut,
+  SourceDisk,
   SourceNic,
 } from "../api";
 
@@ -16,6 +17,8 @@ import {
  * environnement FusionCompute cible pour le plan, puis, pour chaque VM du
  * plan, choisir le datastore et le réseau de destination — un réseau par
  * carte réseau de la VM source (26/10/2026, cartes lues sur le vCenter).
+ * Le datastore choisi pour la VM est celui par défaut ; chaque disque peut
+ * aller sur un autre (03/12/2026), quand la VM ne tient pas sur une LUN.
  *
  * Volontairement séparée de Plans.tsx : la sélection de VM (Inventory.tsx)
  * et le mapping cible sont deux moments différents du flux, avec des
@@ -48,6 +51,11 @@ export default function PlanTargetPage() {
   // Choix en cours par VM puis par clé de carte ("" = ne pas recréer).
   const [pendingNics, setPendingNics] = useState<Record<string, Record<number, string>>>({});
   const [pendingKeepMac, setPendingKeepMac] = useState<Record<string, Record<number, boolean>>>({});
+  // Disques source par VM de plan, et choix en cours par clé de disque
+  // ("" = datastore par défaut de la VM).
+  const [sourceDisks, setSourceDisks] = useState<Record<string, SourceDisk[]> | null>(null);
+  const [disksError, setDisksError] = useState<string | null>(null);
+  const [pendingDisks, setPendingDisks] = useState<Record<string, Record<number, string>>>({});
 
   const fcEndpoints = useMemo(
     () => endpoints.filter((e) => e.kind === "fusioncompute"),
@@ -95,8 +103,33 @@ export default function PlanTargetPage() {
     api.getPlanSourceNics(id)
       .then(setSourceNics)
       .catch((e) => setNicsError(String(e)));
+    setDisksError(null);
+    api.getPlanSourceDisks(id)
+      .then(setSourceDisks)
+      .catch((e) => setDisksError(String(e)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, plan?.target_id]);
+
+  // Datastore propre à un disque ("" = celui de la VM) : choix en cours,
+  // sinon mapping enregistré.
+  function diskTarget(vm: PlanVmOut, disk: SourceDisk): string {
+    const pending = pendingDisks[vm.id]?.[disk.device_key];
+    if (pending !== undefined) return pending;
+    return vm.disk_mappings.find((m) => m.device_key === disk.device_key)?.tgt_datastore_urn ?? "";
+  }
+
+  // Taille provisionnée par datastore pour une VM (même arrondi que le
+  // provisioning : capacité + secteur de signature, au Gio supérieur), pour
+  // prévenir avant le seed qu'une LUN ne suffira pas.
+  function neededByDatastore(vm: PlanVmOut, vmDs: string): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const disk of sourceDisks?.[vm.id] ?? []) {
+      const urn = diskTarget(vm, disk) || vmDs;
+      if (!urn) continue;
+      out[urn] = (out[urn] ?? 0) + Math.ceil((disk.capacity_bytes + 512) / 1024 ** 3);
+    }
+    return out;
+  }
 
   // Réseau cible affiché pour une carte : choix en cours, sinon mapping
   // enregistré, sinon (plan d'avant le mapping par carte) l'ancien réseau
@@ -153,12 +186,29 @@ export default function PlanTargetPage() {
     const anyNet = nics && nics.length > 0
       ? nics.some((nic, i) => nicTarget(vm, nic, i) !== "")
       : !!netUrn;
-    if (!dsUrn && !anyNet) return null;
+    const disks = sourceDisks?.[vm.id];
+    const anyDisk = !!disks && disks.some((d) => diskTarget(vm, d) !== "");
+    if (!dsUrn && !anyNet && !anyDisk) return null;
     const ds = datastores.find((d) => d.urn === dsUrn);
     const net = networks.find((n) => n.urn === netUrn);
     return {
       datastore_urn: dsUrn || null,
       datastore_name: ds?.name ?? (dsUrn ? vm.tgt_datastore_name : null),
+      ...(disks && disks.length > 0
+        ? {
+            disks: disks.map((disk) => {
+              const urn = diskTarget(vm, disk);
+              const saved = vm.disk_mappings.find((m) => m.device_key === disk.device_key);
+              return {
+                device_key: disk.device_key, label: disk.label, capacity_bytes: disk.capacity_bytes,
+                tgt_datastore_urn: urn || null,
+                tgt_datastore_name: urn
+                  ? datastores.find((d) => d.urn === urn)?.name ?? saved?.tgt_datastore_name ?? null
+                  : null,
+              };
+            }),
+          }
+        : {}),
       ...(nics && nics.length > 0
         ? {
             nics: nics.map((nic, i) => {
@@ -206,6 +256,7 @@ export default function PlanTargetPage() {
       setPendingMapping({});
       setPendingNics({});
       setPendingKeepMac({});
+      setPendingDisks({});
       setSaved(true);
       window.setTimeout(() => setSaved(false), 2000);
     }
@@ -219,7 +270,8 @@ export default function PlanTargetPage() {
       </button>
       <h1>Cible FusionCompute — {plan?.name ?? "…"}</h1>
       <p className="muted">
-        Étapes 3 à 5 : connexion à un environnement FusionCompute, puis choix du datastore et,
+        Étapes 3 à 5 : connexion à un environnement FusionCompute, puis choix du datastore (par
+        défaut pour la VM, et au besoin un autre par disque si la VM ne tient pas sur une LUN) et,
         pour chaque carte réseau de la VM source, du réseau de destination. Une carte laissée sur
         « ne pas recréer » n'existera pas sur la VM migrée. « Conserver la MAC » recrée la carte
         avec l'adresse MAC source : ne rallume pas la VM source (rollback) en même temps que la VM
@@ -230,6 +282,11 @@ export default function PlanTargetPage() {
       {nicsError && (
         <p className="muted">
           Cartes réseau source illisibles ({nicsError}) — un seul réseau par VM en attendant.
+        </p>
+      )}
+      {disksError && (
+        <p className="muted">
+          Disques source illisibles ({disksError}) — un seul datastore par VM en attendant.
         </p>
       )}
       {loading && <p className="muted">Chargement…</p>}
@@ -282,7 +339,7 @@ export default function PlanTargetPage() {
               <thead>
                 <tr>
                   <th>VM</th>
-                  <th>Datastore cible</th>
+                  <th>Datastore cible (VM, puis par disque)</th>
                   <th>Réseaux (une ligne par carte source)</th>
                 </tr>
               </thead>
@@ -292,6 +349,12 @@ export default function PlanTargetPage() {
                   const currentDs = pending.datastoreUrn || vm.tgt_datastore_urn || "";
                   const currentNet = pending.networkUrn || vm.tgt_network_urn || "";
                   const nics = sourceNics?.[vm.id];
+                  const disks = sourceDisks?.[vm.id];
+                  const needed = neededByDatastore(vm, currentDs);
+                  const tooSmall = Object.entries(needed).filter(([urn, gb]) => {
+                    const free = datastores.find((d) => d.urn === urn)?.actual_free_gb;
+                    return free != null && gb > free;
+                  });
                   return (
                     <tr key={vm.id}>
                       <td>{vm.src_vm_name}</td>
@@ -311,6 +374,37 @@ export default function PlanTargetPage() {
                         {vm.tgt_datastore_name && !pending.datastoreUrn && (
                           <div className="muted">actuel : {vm.tgt_datastore_name}</div>
                         )}
+                        {disks && disks.length > 0 && disks.map((disk) => (
+                          <div key={disk.device_key} style={{ marginTop: 6 }}>
+                            <div className="muted">
+                              {disk.label} · {Math.ceil(disk.capacity_bytes / 1024 ** 3)} Go
+                            </div>
+                            <select
+                              value={diskTarget(vm, disk)}
+                              onChange={(e) => setPendingDisks((prev) => ({
+                                ...prev,
+                                [vm.id]: { ...prev[vm.id], [disk.device_key]: e.target.value },
+                              }))}
+                            >
+                              <option value="">— datastore de la VM —</option>
+                              {datastores.map((ds) => (
+                                <option key={ds.urn} value={ds.urn}>
+                                  {ds.name}
+                                  {ds.actual_free_gb != null ? ` (${ds.actual_free_gb} Go libres)` : ""}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        ))}
+                        {tooSmall.map(([urn, gb]) => {
+                          const ds = datastores.find((d) => d.urn === urn);
+                          return (
+                            <div key={urn} className="error">
+                              {ds?.name} : {gb} Go nécessaires, {ds?.actual_free_gb} Go libres —
+                              placer certains disques sur un autre datastore
+                            </div>
+                          );
+                        })}
                       </td>
                       <td>
                         {nics && nics.length > 0 ? (

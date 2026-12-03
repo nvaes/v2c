@@ -234,7 +234,7 @@ async def provision_job(job_id: uuid.UUID, db: AsyncSession = Depends(get_db),
                     resp = await run_in_threadpool(
                         fc_client.create_and_attach_volume, relay_vm_id,
                         name=f"v2fc-{job.id}-{d['device_key']}", quantity_gb=quantity_gb,
-                        datastore_urn=plan_vm.tgt_datastore_urn)
+                        datastore_urn=_disk_datastore(plan_vm, d["device_key"])[0])
                     await run_in_threadpool(fc_client.wait_task, resp["taskUri"])
                     job_disk.tgt_volume_uri = resp["uri"]
                     volume = await run_in_threadpool(
@@ -284,21 +284,37 @@ def _volume_gb(capacity_bytes: int) -> int:
     return -(-VolumeWriter.required_volume_size(capacity_bytes) // (1024 ** 3))
 
 
+def _disk_datastore(plan_vm: PlanVm, device_key: int) -> tuple[str, str | None]:
+    """Datastore cible (urn, nom) d'un disque : choix fait pour ce disque
+    dans le plan (disk_mappings), sinon le datastore par défaut de la VM."""
+    for m in plan_vm.disk_mappings or []:
+        if m.get("device_key") == device_key and m.get("tgt_datastore_urn"):
+            return m["tgt_datastore_urn"], m.get("tgt_datastore_name")
+    return plan_vm.tgt_datastore_urn, plan_vm.tgt_datastore_name
+
+
 def _capacity_problem(client: fc.FusionComputeClient, relay: Relay, plan_vm: PlanVm,
                       disks: list[dict]) -> str | None:
     """
-    Avant de créer le moindre volume (26/10/2026) : refuse si le datastore
+    Avant de créer le moindre volume (26/10/2026) : refuse si un datastore
     cible n'a pas la place pour la taille provisionnée complète des disques
-    (volumes thin, mais un datastore plein en cours de copie est bien pire
-    qu'un refus clair), ou si le relais n'a plus assez d'emplacements virtio.
+    qui lui sont destinés (volumes thin, mais un datastore plein en cours de
+    copie est bien pire qu'un refus clair), ou si le relais n'a plus assez
+    d'emplacements virtio. Les disques peuvent être répartis sur plusieurs
+    datastores (03/12/2026) : contrôle par datastore.
     """
-    needed_gb = sum(_volume_gb(d["capacity_bytes"]) for d in disks)
-    ds = client.get_datastore(plan_vm.tgt_datastore_urn)
-    free_gb = ds.get("actualFreeSizeGB", ds.get("freeSizeGB"))
-    if free_gb is not None and needed_gb > free_gb:
-        return (f"espace insuffisant sur le datastore {ds.get('name', plan_vm.tgt_datastore_name)} : "
-                f"{needed_gb} Go nécessaires, {free_gb} Go libres — choisir un autre datastore "
-                f"dans la page Cible FusionCompute du plan")
+    needed: dict[str, list] = {}
+    for d in disks:
+        urn, name = _disk_datastore(plan_vm, d["device_key"])
+        entry = needed.setdefault(urn, [name, 0])
+        entry[1] += _volume_gb(d["capacity_bytes"])
+    for urn, (name, needed_gb) in needed.items():
+        ds = client.get_datastore(urn)
+        free_gb = ds.get("actualFreeSizeGB", ds.get("freeSizeGB"))
+        if free_gb is not None and needed_gb > free_gb:
+            return (f"espace insuffisant sur le datastore {ds.get('name', name)} : "
+                    f"{needed_gb} Go nécessaires, {free_gb} Go libres — choisir un autre datastore "
+                    f"(ou répartir les disques) dans la page Cible FusionCompute du plan")
     relay_vm_id = relay.fc_vm_uri.rstrip("/").rsplit("/", 1)[-1]
     used = len(client.get_vm(relay_vm_id)["vmConfig"]["disks"])
     if used + len(disks) > _RELAY_VIRTIO_SLOTS:

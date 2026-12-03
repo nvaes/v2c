@@ -154,6 +154,9 @@ class PlanVm(Base):
     # Une entrée par carte réseau source (migration 0005) ; tgt_network_*
     # ci-dessus = première carte mappée.
     nic_mappings: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
+    # Datastore par disque (migration 0009) quand les disques ne tiennent pas
+    # tous sur une même LUN ; tgt_datastore_* = datastore par défaut.
+    disk_mappings: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
 
     plan: Mapped["Plan"] = relationship(back_populates="vms")
 

@@ -149,6 +149,22 @@ def nics_many(host: str, user: str, password: str, port: int, verify_tls: bool,
     return out
 
 
+def disks_many(host: str, user: str, password: str, port: int, verify_tls: bool,
+               instance_uuids: list[str]) -> dict[str, list[dict]]:
+    """Disques de chaque VM (SourceVm.disks), une seule connexion — base du
+    choix du datastore cible disque par disque. VM introuvable : liste vide."""
+    out: dict[str, list[dict]] = {}
+    with VSphereClient(host, user, password, port=port, verify=verify_tls) as client:
+        for iu in instance_uuids:
+            try:
+                out[iu] = [{"device_key": d.device_key, "label": d.label,
+                            "capacity_bytes": d.capacity_bytes}
+                           for d in client.find_vm(instance_uuid=iu).disks()]
+            except VSphereError:
+                out[iu] = []
+    return out
+
+
 def is_windows_guest(guest_id: str, guest_name: str) -> bool:
     """Invité Windows d'après vSphere : guestId « windows9Server64Guest »,
     mais aussi « winNetStandardGuest » (2003), « winLonghorn64Guest » (2008)."""

@@ -134,6 +134,9 @@ export const api = {
     }),
   getPlanSourceNics: (planId: string) =>
     request<Record<string, SourceNic[]>>(`/plans/${planId}/source-nics`),
+  // Disques par id de VM de plan (choix du datastore disque par disque).
+  getPlanSourceDisks: (planId: string) =>
+    request<Record<string, SourceDisk[]>>(`/plans/${planId}/source-disks`),
   // OS invité par id de VM de plan (VM introuvable sur la source : absente).
   getPlanSourceGuests: (planId: string) =>
     request<Record<string, SourceGuest>>(`/plans/${planId}/source-guests`),
@@ -224,6 +227,7 @@ export interface PlanReport {
   summary: { vms: number; migrated: number; in_progress: number; not_started: number };
   vms: {
     name: string; instance_uuid: string; datastore: string | null;
+    disk_datastores?: PlanDiskMapping[];
     nics: { label: string; src_network: string; tgt_network_name: string | null; mac: string; keep_mac: boolean }[];
     job: null | {
       state: string; state_since: string; created_at: string; relay: string | null;
@@ -248,7 +252,14 @@ export interface PlanVmOut {
   tgt_datastore_urn: string | null; tgt_datastore_name: string | null;
   tgt_network_urn: string | null; tgt_network_name: string | null;
   nic_mappings: PlanNicMapping[];
+  disk_mappings: PlanDiskMapping[];
 }
+// Un disque source et son datastore FusionCompute (null : datastore de la VM).
+export interface PlanDiskMapping {
+  device_key: number; label: string; capacity_bytes: number;
+  tgt_datastore_urn: string | null; tgt_datastore_name: string | null;
+}
+export interface SourceDisk { device_key: number; label: string; capacity_bytes: number; }
 // Une carte réseau source et son réseau FusionCompute (null : non recréée).
 export interface PlanNicMapping {
   device_key: number; label: string; adapter: string; mac: string; src_network: string;
@@ -311,6 +322,7 @@ export interface PlanVmMappingUpdate {
   datastore_urn?: string | null; datastore_name?: string | null;
   network_urn?: string | null; network_name?: string | null;
   nics?: PlanNicMapping[];
+  disks?: PlanDiskMapping[];
 }
 
 // -- relais et jobs (ARCHITECTURE.md §5/§7.1, ajoutés le 17/09/2026) ------

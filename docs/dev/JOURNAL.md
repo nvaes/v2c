@@ -2295,3 +2295,22 @@ vCenter a été déployé, pas l'IP d'une autre appliance. Cas rencontré : l'IP
 saisie était celle du VxRail Manager, qui répond sur `/sdk` par un JSON à lui
 → sonde « is down or is not a VIM server ». FusionCompute garde « Hôte ou
 adresse IP ». Le DNS du serveur est bien résolu depuis les conteneurs.
+
+## 55. Plan : datastore cible par disque (03/12/2026)
+
+Cas rencontré : une VM dont la somme des disques dépasse la place libre de
+toute LUN de destination — impossible à planifier avec un seul datastore par
+VM. Désormais :
+- `plan_vms.disk_mappings` (migration 0009, JSON comme `nic_mappings`) :
+  `{device_key, label, capacity_bytes, tgt_datastore_urn, tgt_datastore_name}`.
+  Le datastore de la VM (`tgt_datastore_*`) reste le défaut pour tout disque
+  sans urn ; il reste obligatoire pour créer un job.
+- `GET /plans/{id}/source-disks` (disques lus sur le vCenter) ; le PUT
+  `/mapping` accepte `disks`.
+- Page Cible FusionCompute : sous le datastore de la VM, un sélecteur par
+  disque (« datastore de la VM » par défaut) et une alerte en rouge quand la
+  taille provisionnée destinée à un datastore dépasse sa place libre.
+- Provisioning : chaque volume est créé sur le datastore de son disque ; la
+  vérification d'espace se fait par datastore (`_disk_datastore`,
+  `_capacity_problem`, tests dans `test_capacity_check.py`).
+- Rapport de plan : les disques placés hors du datastore par défaut sont listés.

@@ -18,7 +18,7 @@ from ..cache import get_cached_inventory
 from ..db import get_db, get_session_factory
 from ..models import Credential, Endpoint, Job, JobDisk, Plan, PlanVm, Relay, SyncRound, User
 from ..schemas import (PlanAutoRequest, PlanAutoResponse, PlanCreate, PlanOut, PlanPreflightResponse, PlanTargetUpdate,
-                       PlanVmMappingUpdate, SourceGuest, SourceNic)
+                       PlanVmMappingUpdate, SourceDisk, SourceGuest, SourceNic)
 from ..security import decrypt_credential_password, require_role
 from .jobs import _connection_args
 from datamover import fusioncompute as fc
@@ -157,6 +157,31 @@ async def plan_source_nics(plan_id: uuid.UUID, db: AsyncSession = Depends(get_db
     return {str(v.id): by_uuid.get(v.src_instance_uuid, []) for v in plan.vms}
 
 
+@router.get("/{plan_id}/source-disks", response_model=dict[str, list[SourceDisk]])
+async def plan_source_disks(plan_id: uuid.UUID, db: AsyncSession = Depends(get_db),
+                            _user: User = Depends(require_role("viewer"))) -> dict:
+    """Disques actuels de chaque VM du plan, lus sur le vCenter/ESXi source,
+    par id de VM de plan — base du choix du datastore disque par disque."""
+    result = await db.execute(
+        select(Plan).where(Plan.id == plan_id).options(selectinload(Plan.vms)))
+    plan = result.scalar_one_or_none()
+    if plan is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="plan introuvable")
+
+    endpoint = await db.get(Endpoint, plan.source_id)
+    cred = await db.get(Credential, endpoint.credential_id)
+    try:
+        by_uuid = await run_in_threadpool(
+            vsphere_bridge.disks_many, host=endpoint.url, user=cred.username,
+            password=decrypt_credential_password(cred), port=endpoint.port or 443,
+            verify_tls=endpoint.verify_tls,
+            instance_uuids=[v.src_instance_uuid for v in plan.vms])
+    except Exception as exc:                            # noqa: BLE001
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
+                            detail=f"connexion à {endpoint.name} impossible : {exc}") from exc
+    return {str(v.id): by_uuid.get(v.src_instance_uuid, []) for v in plan.vms}
+
+
 @router.get("/{plan_id}/source-guests", response_model=dict[str, SourceGuest])
 async def plan_source_guests(plan_id: uuid.UUID, db: AsyncSession = Depends(get_db),
                              _user: User = Depends(require_role("viewer"))) -> dict:
@@ -243,6 +268,9 @@ async def set_plan_vm_mapping(plan_id: uuid.UUID, plan_vm_id: uuid.UUID,
         first = next((n for n in nics if n.tgt_network_urn), None)
         plan_vm.tgt_network_urn = first.tgt_network_urn if first else None
         plan_vm.tgt_network_name = first.tgt_network_name if first else None
+    if body.disks is not None:
+        plan_vm.disk_mappings = [d.model_dump()
+                                 for d in sorted(body.disks, key=lambda d: d.device_key)]
     await db.commit()
 
     result = await db.execute(

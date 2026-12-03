@@ -72,7 +72,17 @@ export default function PlanReportPage() {
           </h2>
           <table className="kv">
             <tbody>
-              <tr><th>Datastore cible</th><td>{vm.datastore ?? "—"}</td></tr>
+              <tr>
+                <th>Datastore cible</th>
+                <td>
+                  {vm.datastore ?? "—"}
+                  {(vm.disk_datastores ?? []).map((d) => (
+                    <div key={d.device_key} className="muted">
+                      {d.label || `disque ${d.device_key}`} → {d.tgt_datastore_name ?? d.tgt_datastore_urn}
+                    </div>
+                  ))}
+                </td>
+              </tr>
               <tr>
                 <th>Réseaux</th>
                 <td>

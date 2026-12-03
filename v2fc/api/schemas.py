@@ -256,6 +256,22 @@ class SourceNic(BaseModel):
     network: str
 
 
+class PlanDiskMapping(BaseModel):
+    """Un disque de la VM source et son datastore FusionCompute cible
+    (`tgt_datastore_urn` absent : datastore par défaut de la VM)."""
+    device_key: int
+    label: str = ""
+    capacity_bytes: int = 0
+    tgt_datastore_urn: str | None = None
+    tgt_datastore_name: str | None = None
+
+
+class SourceDisk(BaseModel):
+    device_key: int
+    label: str
+    capacity_bytes: int
+
+
 class SourceGuest(BaseModel):
     guest_id: str
     guest_name: str
@@ -273,6 +289,7 @@ class PlanVmOut(BaseModel):
     tgt_network_urn: str | None = None
     tgt_network_name: str | None = None
     nic_mappings: list[PlanNicMapping] = Field(default_factory=list)
+    disk_mappings: list[PlanDiskMapping] = Field(default_factory=list)
 
 
 class PlanOut(BaseModel):
@@ -315,6 +332,9 @@ class PlanVmMappingUpdate(BaseModel):
     network_name: str | None = None
     # Mapping par carte (remplace network_* si fourni).
     nics: list[PlanNicMapping] | None = None
+    # Datastore par disque (remplace la liste entière si fourni) ; un disque
+    # absent ou sans urn va sur datastore_urn.
+    disks: list[PlanDiskMapping] | None = None
 
 # --------------------------------------------------------------------------
 # Relais (VM agent dans le cluster FusionCompute, ARCHITECTURE.md §7.1/§13)

@@ -47,6 +47,7 @@ async def plan_report(plan_id: uuid.UUID, db: AsyncSession = Depends(get_db),
         entry = {
             "name": vm.src_vm_name, "instance_uuid": vm.src_instance_uuid,
             "datastore": vm.tgt_datastore_name,
+            "disk_datastores": [m for m in (vm.disk_mappings or []) if m.get("tgt_datastore_urn")],
             "nics": vm.nic_mappings or ([{"label": "carte réseau", "src_network": "",
                                           "tgt_network_name": vm.tgt_network_name,
                                           "mac": "", "keep_mac": False}]
