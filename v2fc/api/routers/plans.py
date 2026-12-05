@@ -20,7 +20,7 @@ from ..models import Credential, Endpoint, Job, JobDisk, Plan, PlanVm, Relay, Sy
 from ..schemas import (PlanAutoRequest, PlanAutoResponse, PlanCreate, PlanOut, PlanPreflightResponse, PlanTargetUpdate,
                        PlanVmMappingUpdate, SourceDisk, SourceGuest, SourceNic)
 from ..security import decrypt_credential_password, require_role
-from .jobs import _connection_args
+from .jobs import _connection_args, _release_volumes
 from datamover import fusioncompute as fc
 
 router = APIRouter(prefix="/api/v1/plans", tags=["plans"])
@@ -415,46 +415,4 @@ async def _delete_plan_work(db: AsyncSession, plan: Plan, jobs: list[Job], delet
 # Copie ou bascule en cours : un job dans ces états ne se supprime pas.
 _BUSY_STATES = {"PROVISIONING", "CUTOVER_PENDING", "QUIESCING", "FINAL_DELTA",
                 "FINALIZING", "ROLLBACK"}
-
-
-async def _release_volumes(db: AsyncSession, job: Job,
-                           log: Callable[[str, str], None] = lambda level, msg: None) -> None:
-    """Détache du relais puis supprime les volumes FusionCompute d'un job."""
-    disks = [d for d in (await db.execute(
-        select(JobDisk).where(JobDisk.job_id == job.id))).scalars() if d.tgt_volume_uri]
-    if not disks:
-        log("info", f"{job.src_vm_name} : aucun volume FusionCompute à supprimer")
-        return
-    target = await db.get(Endpoint, job.target_id)
-    args = await _connection_args(db, target)
-    relay = await db.get(Relay, job.relay_id) if job.relay_id else None
-    name = job.src_vm_name
-
-    def _release() -> None:
-        log("info", f"{name} : connexion au VRM {args['host']}")
-        with fc.FusionComputeClient(args["host"], args["user"], args["password"],
-                                    port=target.port or fc.DEFAULT_API_PORT,
-                                    verify=target.verify_tls) as client:
-            relay_vm_id = relay.fc_vm_uri.rstrip("/").rsplit("/", 1)[-1] if relay else None
-            on_relay = ({d["volumeUrn"] for d in client.get_vm(relay_vm_id)["vmConfig"]["disks"]}
-                        if relay_vm_id else set())
-            for i, d in enumerate(disks, 1):
-                vol_id = d.tgt_volume_uri.rstrip("/").rsplit("/", 1)[-1]
-                urn = f"urn:sites:{client.site.id}:volumes:{vol_id}"
-                label = f"{name} : volume {i}/{len(disks)} ({vol_id}, {d.capacity_bytes / 2**30:.0f} Gio)"
-                try:
-                    client.get_volume(vol_id)
-                except fc.FusionComputeError:
-                    log("info", f"{label} déjà supprimé")
-                    continue
-                if urn in on_relay:
-                    log("info", f"{label} : détachement du relais…")
-                    client.wait_task(client.detach_volume(relay_vm_id, vol_urn=urn)["taskUri"])
-                log("info", f"{label} : suppression…")
-                task = client.delete_volume(vol_id).get("taskUri")
-                if task:
-                    client.wait_task(task)
-                log("info", f"{label} supprimé")
-
-    await run_in_threadpool(_release)
 

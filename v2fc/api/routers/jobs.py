@@ -17,7 +17,10 @@ Jobs de migration — machine à états (ARCHITECTURE.md §5) et exécution.
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -153,6 +156,17 @@ async def delete_job(job_id: uuid.UUID, db: AsyncSession = Depends(get_db),
     if job.state not in ("CREATED", "VALIDATING", "FAILED", "ROLLED_BACK"):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT,
                             detail=f"job en état {job.state} — l'arrêter avant de le supprimer")
+    # Volumes laissés sur le relais par un provisioning échoué ou une
+    # migration abandonnée (05/12/2026) : sans ça ils y restaient attachés,
+    # orphelins, et bloquaient les emplacements virtio. Mêmes règles que la
+    # suppression d'un plan : une VM cible créée garde ses volumes.
+    if not job.tgt_vm_uri:
+        try:
+            await _release_volumes(db, job)
+        except fc.FusionComputeError as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
+                                detail=f"suppression des volumes sur FusionCompute impossible : {exc} "
+                                       f"— job conservé") from exc
     await db.delete(job)
     await db.commit()
 
@@ -206,6 +220,25 @@ async def provision_job(job_id: uuid.UUID, db: AsyncSession = Depends(get_db),
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
                                 detail=f"connexion FusionCompute impossible : {exc}") from exc
 
+    # Contrôle de place et création des volumes sous le même verrou : deux
+    # provisionings lancés ensemble sur un relais passaient chacun le contrôle
+    # puis le remplissaient à deux (10321078 au-delà de 25 disques virtio).
+    relay_lock = _RELAY_LOCKS.setdefault(relay.id, asyncio.Lock()) if relay else contextlib.nullcontext()
+    async with relay_lock:
+        await _provision_volumes(db, job, disks, plan_vm, relay, fc_client)
+
+    _set_state(job, "SEEDING")
+    await _log(db, job.id, "provisioning terminé — prêt pour le seed")
+    await db.commit()
+    return await _load_job_full(db, job.id)
+
+
+# Un verrou par relais, dans ce processus (uvicorn tourne sans --workers).
+_RELAY_LOCKS: dict[uuid.UUID, asyncio.Lock] = {}
+
+
+async def _provision_volumes(db: AsyncSession, job: Job, disks: list[dict], plan_vm: PlanVm | None,
+                             relay: Relay | None, fc_client: fc.FusionComputeClient | None) -> None:
     if fc_client is not None and plan_vm is not None:
         try:
             problem = await run_in_threadpool(_capacity_problem, fc_client, relay, plan_vm, disks)
@@ -258,19 +291,15 @@ async def provision_job(job_id: uuid.UUID, db: AsyncSession = Depends(get_db),
     if volume_errors:
         # Sans volume cible, un seed écrirait silencieusement en local : le job
         # échoue. Les volumes déjà créés restent attachés au relais (leur URI
-        # est dans job_disks) — à détacher/supprimer avant de recréer le job.
+        # est dans job_disks) ; la suppression du job les détache et les supprime.
         _set_state(job, "FAILED")
         await _log(db, job.id, "provisioning échoué — aucun seed possible sans tous les "
-                               "volumes cibles ; supprimer ce job et le recréer", "error")
+                               "volumes cibles ; supprimer ce job (ses volumes sont libérés "
+                               "du relais) et le recréer", "error")
         await db.commit()
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
                             detail="création de volume FusionCompute échouée — "
                                    + " ; ".join(volume_errors))
-
-    _set_state(job, "SEEDING")
-    await _log(db, job.id, "provisioning terminé — prêt pour le seed")
-    await db.commit()
-    return await _load_job_full(db, job.id)
 
 
 # Volumes virtio par VM sur FusionCompute (§7.4) : limite des disques
@@ -322,6 +351,48 @@ def _capacity_problem(client: fc.FusionComputeClient, relay: Relay, plan_vm: Pla
                 f"pas de place pour les {len(disks)} disque(s) de cette VM — terminer ou "
                 f"supprimer d'autres migrations en cours d'abord")
     return None
+
+
+async def _release_volumes(db: AsyncSession, job: Job,
+                           log: Callable[[str, str], None] = lambda level, msg: None) -> None:
+    """Détache du relais puis supprime les volumes FusionCompute d'un job."""
+    disks = [d for d in (await db.execute(
+        select(JobDisk).where(JobDisk.job_id == job.id))).scalars() if d.tgt_volume_uri]
+    if not disks:
+        log("info", f"{job.src_vm_name} : aucun volume FusionCompute à supprimer")
+        return
+    target = await db.get(Endpoint, job.target_id)
+    args = await _connection_args(db, target)
+    relay = await db.get(Relay, job.relay_id) if job.relay_id else None
+    name = job.src_vm_name
+
+    def _release() -> None:
+        log("info", f"{name} : connexion au VRM {args['host']}")
+        with fc.FusionComputeClient(args["host"], args["user"], args["password"],
+                                    port=target.port or fc.DEFAULT_API_PORT,
+                                    verify=target.verify_tls) as client:
+            relay_vm_id = relay.fc_vm_uri.rstrip("/").rsplit("/", 1)[-1] if relay else None
+            on_relay = ({d["volumeUrn"] for d in client.get_vm(relay_vm_id)["vmConfig"]["disks"]}
+                        if relay_vm_id else set())
+            for i, d in enumerate(disks, 1):
+                vol_id = d.tgt_volume_uri.rstrip("/").rsplit("/", 1)[-1]
+                urn = f"urn:sites:{client.site.id}:volumes:{vol_id}"
+                label = f"{name} : volume {i}/{len(disks)} ({vol_id}, {d.capacity_bytes / 2**30:.0f} Gio)"
+                try:
+                    client.get_volume(vol_id)
+                except fc.FusionComputeError:
+                    log("info", f"{label} déjà supprimé")
+                    continue
+                if urn in on_relay:
+                    log("info", f"{label} : détachement du relais…")
+                    client.wait_task(client.detach_volume(relay_vm_id, vol_urn=urn)["taskUri"])
+                log("info", f"{label} : suppression…")
+                task = client.delete_volume(vol_id).get("taskUri")
+                if task:
+                    client.wait_task(task)
+                log("info", f"{label} supprimé")
+
+    await run_in_threadpool(_release)
 
 
 # ---------------------------------------------------------------------------

@@ -2330,3 +2330,21 @@ HTTP 500, aucun log, job figé en QUIESCING.
   `v2fc/docker-compose.override.yml` local (ignoré par git, les resolvers sont
   propres au site).
 - Le job bloqué a été repassé à la main en SYNCED avec une ligne de log.
+
+## 57. Provisioning simultané : relais saturé et volumes orphelins (05/12/2026)
+
+Cas rencontré : deux jobs provisionnés à quelques secondes d'écart sur le
+même relais (5 et 6 disques, 18 emplacements déjà pris). Chacun a passé
+`_capacity_problem` avant que l'autre ne crée ses volumes ; le relais a
+atteint 25 disques virtio et le VRM a refusé la suite (`10321078`, « le
+nombre de disques de ce type de bus a atteint la limite »). Les deux jobs
+sont passés en FAILED, avec 7 volumes déjà attachés au relais.
+
+- Contrôle de place et création des volumes sous un `asyncio.Lock` par
+  relais (`_RELAY_LOCKS`, `_provision_volumes`) : un seul processus uvicorn,
+  un verrou en mémoire suffit.
+- `DELETE /jobs/{id}` détache et supprime les volumes du job sur
+  FusionCompute (`_release_volumes`, déplacé de `plans.py` vers `jobs.py`),
+  sauf si la VM cible a été créée. Avant, ces volumes restaient orphelins
+  sur le relais et en occupaient les emplacements. Échec VRM : 502, job
+  conservé.
