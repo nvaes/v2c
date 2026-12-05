@@ -887,7 +887,9 @@ async def start_cutover(job_id: uuid.UUID, body: JobCutoverRequest,
         job.spec = {**job.spec, "network_source": _merge_source_network(
             job.spec.get("network_source"), network)}
         await _log(db, job.id, f"VM source arrêtée ({mode}) — prêt pour le delta final")
-    except VSphereError as exc:
+    # OSError : DNS ou réseau vers vCenter (gaierror, timeout, TLS) — sans
+    # lui le job restait bloqué en QUIESCING, sans log, sur un HTTP 500.
+    except (VSphereError, OSError) as exc:
         _set_state(job, "SYNCED")
         await _log(db, job.id, f"extinction de la VM source échouée : {exc}", "error")
         await db.commit()

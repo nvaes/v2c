@@ -2314,3 +2314,19 @@ VM. Désormais :
   vérification d'espace se fait par datastore (`_disk_datastore`,
   `_capacity_problem`, tests dans `test_capacity_check.py`).
 - Rapport de plan : les disques placés hors du datastore par défaut sont listés.
+
+## 56. Bascule bloquée en QUIESCING sur panne DNS (05/12/2026)
+
+Cas rencontré : le resolver principal du serveur ne répond plus. L'hôte
+passe au second, mais le DNS interne de Docker (127.0.0.11) ne relayait
+qu'au premier : `api` et `runner` ne résolvaient plus le vCenter.
+`start_cutover` a levé `socket.gaierror` dans `fetch_thumbprint`, avant toute
+connexion (VM source non touchée), et ne rattrapait que `VSphereError` :
+HTTP 500, aucun log, job figé en QUIESCING.
+
+- `start_cutover` rattrape aussi `OSError` (DNS, timeout, TLS) : retour en
+  SYNCED + log d'erreur, comme une erreur vSphere ; la bascule est relançable.
+- Côté serveur : `dns:` explicite pour `api` et `runner` dans un
+  `v2fc/docker-compose.override.yml` local (ignoré par git, les resolvers sont
+  propres au site).
+- Le job bloqué a été repassé à la main en SYNCED avec une ligne de log.
