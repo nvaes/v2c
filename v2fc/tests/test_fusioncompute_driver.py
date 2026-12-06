@@ -256,7 +256,7 @@ def test_create_and_attach_volume_sends_documented_fields(monkeypatch):
         "name": "disk-2000", "quantityGB": 80,
         "datastoreUrn": "urn:sites:1:datastores:1",
         "isThin": True, "type": "normal",
-        "indepDisk": True, "persistentDisk": True,
+        "indepDisk": False, "persistentDisk": True,
     }
     assert out["urn"] == "urn:sites:1:volumes:78"
     assert out["taskUri"] == "service/sites/1/tasks/1"

@@ -2348,3 +2348,17 @@ sont passés en FAILED, avec 7 volumes déjà attachés au relais.
   sauf si la VM cible a été créée. Avant, ces volumes restaient orphelins
   sur le relais et en occupaient les emplacements. Échec VRM : 502, job
   conservé.
+
+## 58. Volumes cibles en disque dépendant (06/12/2026)
+
+Les VM basculées avaient leurs disques en « indépendant persistant » : le
+volume est créé par `createattachvol` avec `indepDisk=True` et garde ce
+mode quand il est rattaché à la VM cible. Il faut un disque dépendant, pris
+en compte par les snapshots et les sauvegardes FusionCompute.
+
+- `create_and_attach_volume` : `indep_disk=False` par défaut
+  (`persistentDisk` reste à `True`). Les datastores cibles sont de type
+  LUNPOME/LOCALPOME (virtualisés) ; seul le stockage bloc non virtualisé
+  impose des disques indépendants.
+- Les volumes déjà provisionnés avant ce changement restent indépendants :
+  à corriger côté FusionCompute, ou recréer le job.

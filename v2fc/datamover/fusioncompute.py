@@ -409,7 +409,7 @@ class FusionComputeClient:
 
     def create_and_attach_volume(self, vm_id: str, *, name: str, quantity_gb: int,
                                  datastore_urn: str, is_thin: bool = True,
-                                 vol_type: str = "normal", indep_disk: bool = True,
+                                 vol_type: str = "normal", indep_disk: bool = False,
                                  persistent_disk: bool = True,
                                  sequence_num: int | None = None) -> dict:
         """
@@ -419,10 +419,14 @@ class FusionComputeClient:
         de ce projet (un volume par disque source, jamais réutilisé), pas
         la variante en deux temps (`POST <vol_uri>` puis `attachvol`).
 
-        `indep_disk=True` par défaut : le document précise que le stockage
-        bloc n'accepte que des disques indépendants (« Block storage only
-        supports independent disks »), et un volume de migration ne doit
-        de toute façon jamais être affecté par un snapshot du relais.
+        `indep_disk=False` par défaut (disque dépendant, persistant) : le
+        volume devient le disque de la VM cible à la bascule et doit y suivre
+        ses snapshots et sauvegardes, comme le disque source (un disque
+        indépendant est bloqué en preflight). Le mode ne change pas à
+        l'attachement, il est donc fixé ici. Seul le stockage bloc non
+        virtualisé exige des disques indépendants (« Block storage only
+        supports independent disks ») ; les datastores LUNPOME/LOCALPOME
+        (virtualisés) acceptent les disques dépendants.
 
         Retourne la réponse brute (`urn`, `uri`, `taskUrn`, `taskUri`) —
         c'est à l'appelant de faire `wait_task(taskUri)` avant de considérer
